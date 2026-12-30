@@ -200,7 +200,7 @@ def test_check_description_dispatches_on_content_type():
     assert check_description("text/markdown", md, "s")[0].kind == "relative-image"
     assert check_description("text/x-rst", md, "s")[0].kind == "relative-image"
     html = '<img src="docs/x.png">'
-    assert check_description("text/html", html, "s")[0].kind == "relative-image"
+    assert [f.kind for f in check_description("text/html", html, "s")] == ["unknown-content-type", "relative-image"]
 
 
 # --- --pypi mode (mocked) -------------------------------------------------------
@@ -453,7 +453,7 @@ def test_single_quote_title():
 def test_check_description_case_insensitive():
     html = '<img src="docs/x.png">'
     fs = check_description("TEXT/HTML", html, "s")
-    assert [f.kind for f in fs] == ["relative-image"]
+    assert [f.kind for f in fs] == ["unknown-content-type", "relative-image"]
 
 
 def test_cli_pypi_invalid_name(capsys):
@@ -488,4 +488,4 @@ def test_python_m_module(monkeypatch, capsys):
     with pytest.raises(SystemExit) as e:
         runpy.run_module("readmeta", run_name="__main__")
     assert e.value.code == 0
-    assert "0.2.0" in capsys.readouterr().out
+    assert "0.3.0" in capsys.readouterr().out
