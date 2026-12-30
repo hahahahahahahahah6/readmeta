@@ -24,7 +24,7 @@ def _report(name: str, version: str, content_type: str, source: str, description
     return 1
 
 
-def main(argv: list[str] | None = None) -> int:
+def _main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="readmeta",
         description=(
@@ -116,9 +116,10 @@ def main(argv: list[str] | None = None) -> int:
                 worst = max(worst, 2)
                 continue
             rc = _report(name, version, ctype, path, desc)
-            worst = max(worst, rc)
             if args.fix:
                 worst = max(worst, _fix_one(args, path, name, version, ctype))
+            else:
+                worst = max(worst, rc)
         return worst
 
     return 2  # pragma: no cover
@@ -148,9 +149,9 @@ def _fix_one(args: argparse.Namespace, path: str, name: str, version: str, ctype
         return 2
 
     if not rewrites:
-        print(f"--fix: {out_path}: nothing to rewrite (already clean).")
-        return 0
-    print(f"--fix: rewrote {len(rewrites)} reference(s) -> {out_path}\n")
+        print(f"--fix: {out_path}: nothing to rewrite.")
+    if rewrites:
+        print(f"--fix: rewrote {len(rewrites)} reference(s) -> {out_path}\n")
     for r in rewrites:
         print(f"  [{r.kind}] {r.context}\n      {r.old}\n      -> {r.new}\n")
 
@@ -163,6 +164,17 @@ def _fix_one(args: argparse.Namespace, path: str, name: str, version: str, ctype
         return 1
     print("--fix: fixed artifact is clean.")
     return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    try:
+        result = _main(argv)
+        sys.stdout.flush()
+        return result
+    except BrokenPipeError:
+        import os
+        sys.stdout = open(os.devnull, "w")
+        return 0
 
 
 if __name__ == "__main__":
