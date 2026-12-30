@@ -9,6 +9,8 @@ PyPI renders the `long_description` from your built artifact (the body of `METAD
 - **Relative images** (`![shot](docs/shot.png)`) → 404, PyPI has no `docs/` folder
 - **Relative links** (`[usage](docs/usage.md)`) → resolve against `pypi.org`, broken
 - **Raw SVG references** (`assets/logo.svg`) → 404; PyPI doesn't serve repo files
+- **Missing descriptions** — empty, whitespace-only or setuptools `UNKNOWN` descriptions
+- **Unknown content types** — PyPI supports `text/plain`, `text/x-rst`, and `text/markdown`
 - **In-page anchors** (`[setup](#instalation)`) → go nowhere when the heading id doesn't exist
 
 `twine check` validates that the description *renders* — it does not check that any link or image actually *resolves*.
@@ -59,7 +61,7 @@ Found 2 issue(s):
 
 Exit codes are CI-friendly: `0` = clean, `1` = issues found, `2` = error (unreadable artifact, PyPI unreachable, bad usage).
 
-### `--fix`: rewrite at build time (v0.2)
+### `--fix`: rewrite at build time
 
 Checking tells you what's broken; `--fix` rewrites it. This is a **build-pipeline
 step**, not a source edit — your source README keeps its GitHub-friendly relative
@@ -89,11 +91,12 @@ What `--fix` does:
 - Or resolve everything against your own base with `--base-url
   https://cdn.example.com/static/` (mutually exclusive with `--repo`).
 - Writes `*.fixed.whl` / `*.fixed.tar.gz` next to the inputs (or into `--out-dir`).
-  Inputs are never modified.
+  Inputs are never modified. Fixed wheels have their METADATA hash and size updated in RECORD.
 - Never touches fenced code blocks, inline code spans, or `<pre>`/`<code>` —
   documentation *about* a bad pattern is not rewritten.
 - Cannot rewrite broken in-page anchors (`#anchor` has no sensible absolute form);
-  those are reported as remaining issues for you to fix by hand.
+  those are reported as remaining issues for you to fix by hand. Missing descriptions
+  and unknown content types also require manual correction.
 
 Example:
 
@@ -114,7 +117,7 @@ $ readmeta check dist/* --fix --repo octo/demo
 ```
 
 With `--fix`, the exit code is `0` when everything was clean or fully rewritten,
-`1` when unrewritable issues (anchors) remain, `2` on error.
+`1` when unrewritable issues (anchors, missing descriptions, or unknown content types) remain, `2` on error.
 
 ## CI example
 
@@ -150,9 +153,9 @@ With `--fix`, the exit code is `0` when everything was clean or fully rewritten,
 
 ## How it works
 
-1. Reads `long_description` from `.whl` (`zipfile` → `.dist-info/METADATA`) or `.tar.gz` (`tarfile` → `PKG-INFO`), plus the `Description-Content-Type` header.
+1. Reads `long_description` from wheels (`.whl`) and sdists (`.zip`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tar.xz`, and `.tar`), with case-insensitive extensions, plus the `Description-Content-Type` header.
 2. For `text/html`, parses with `html.parser` and validates every `img[src]`, `a[href]`, and `#anchor` against collected element ids (explicit ids plus GitHub-style heading slugs).
-3. For Markdown/RST (what artifacts actually carry — the raw source, not rendered HTML), scans with regexes: inline and reference-style images/links, embedded `<img>` tags, RST `image::`/`figure::` directives, and `#anchor` links against `# Heading` slugs.
+3. For Markdown/RST (what artifacts actually carry — the raw source, not rendered HTML), scans inline and reference-style images/links (including angle-bracket URLs and nested images), raw HTML links, images and `srcset`, RST inline links, `image::`/`figure::` directives and their `:target:` options, and `#anchor` links against headings and HTML ids.
 4. `--fix` locates the same matches on code-masked text (positions preserved) and splices absolute URLs into the original, then rewrites the `METADATA`/`PKG-INFO` body inside a copy of the artifact.
 5. `--pypi` mode fetches `https://pypi.org/pypi/<name>/json` and checks the hosted description.
 
