@@ -145,7 +145,7 @@ def test_fix_html_img_src_and_srcset():
     assert "https://raw.githubusercontent.com/octo/demo/main/docs/a@2x.png 2x" in new
     assert 'src="docs/nope.png"' in new  # inside <pre>: untouched
     assert 'href="https://github.com/octo/demo/blob/main/docs/page.md"' in new
-    assert len(rewrites) == 3  # img src, srcset, a href
+    assert len(rewrites) == 4  # img src, two srcset candidates, a href
 
 
 def test_fix_rst_directives():
