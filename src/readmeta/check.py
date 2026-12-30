@@ -16,6 +16,7 @@ import zipfile
 from dataclasses import dataclass
 from email import message_from_string
 from html.parser import HTMLParser
+from urllib.parse import unquote
 
 from . import __version__
 
@@ -52,10 +53,11 @@ HINTS = {
 
 
 def _is_external(url: str) -> bool:
-    u = url.strip().lower()
-    return u.startswith(
-        ("http://", "https://", "//", "data:", "mailto:", "tel:", "ftp:")
-    )
+    u = url.strip()
+    if u.startswith("//"):
+        return True
+    m = re.match(r"^([a-zA-Z][a-zA-Z0-9+.-]*):", u)
+    return bool(m and len(m.group(1)) > 1)
 
 
 def _github_slug(text: str) -> str:
@@ -73,14 +75,27 @@ def _sort_key(f: Finding) -> tuple[str, int]:
     return (f.context, 0)
 
 
+def _srcset_spans(value: str):
+    i, n = 0, len(value)
+    while i < n:
+        while i < n and (value[i].isspace() or value[i] == ","):
+            i += 1
+        start = i
+        while i < n and not value[i].isspace():
+            i += 1
+        end = i
+        while end > start and value[end - 1] == ",":
+            end -= 1
+        if end > start:
+            yield start, end
+        if end != i:
+            continue
+        while i < n and value[i] != ",":
+            i += 1
+
+
 def _srcset_urls(srcset: str) -> list[str]:
-    """Split a srcset attribute into its candidate URLs."""
-    urls = []
-    for part in srcset.split(","):
-        part = part.strip()
-        if part:
-            urls.append(part.split()[0])
-    return urls
+    return [srcset[a:b] for a, b in _srcset_spans(srcset)]
 
 
 # ---------------------------------------------------------------------------
@@ -108,7 +123,9 @@ class _ReadmeHTMLParser(HTMLParser):
         line = self.getpos()[0]
         ident = a.get("id")
         if ident:
-            self._add_id(ident)
+            self.ids.add(ident)
+        if tag == "a" and a.get("name"):
+            self.ids.add(a["name"])
         if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
             self._heading_text = ""
         elif tag in ("img", "source"):
@@ -137,6 +154,7 @@ class _ReadmeHTMLParser(HTMLParser):
 def check_html(html: str, source: str = "<html>") -> list[Finding]:
     """Check an HTML long description. Returns findings sorted by line."""
     # Mask <pre>/<code> blocks: documentation *about* bad patterns must not flag.
+    html = _mask_spans(r"<!--.*?-->", html, re.S)
     html = _mask_spans(r"<pre\b.*?</pre>", html, re.S | re.I)
     html = _mask_spans(r"<code\b.*?</code>", html, re.S | re.I)
     parser = _ReadmeHTMLParser()
@@ -161,7 +179,7 @@ def check_html(html: str, source: str = "<html>") -> list[Finding]:
         out.append(Finding(kind, h, ctx(line), HINTS[kind]))
 
     for target, line in parser.anchors:
-        if target not in parser.ids:
+        if unquote(target) not in parser.ids:
             out.append(Finding("broken-anchor", "#" + target, ctx(line), HINTS["broken-anchor"]))
 
     out.sort(key=_sort_key)
@@ -175,17 +193,15 @@ def check_html(html: str, source: str = "<html>") -> list[Finding]:
 # Inline Markdown: ![alt](url), [text](url "title"), [text](url 'title').
 # The URL group tolerates balanced parens, e.g. docs/a_(b).png.
 _MD_INLINE = re.compile(
-    r"(!?)\[[^\]]*\]\(\s*((?:[^()\s]|\([^()]*\))+)"
-    r"(?:\s+(?:\"[^\"]*\"|'[^']*'))?\)"
+    r"(!?)\[(?:[^\[\]]|!\[[^\]]*\]\([^)]*\))*\]\(\s*(<[^>\n]*>|(?:[^()\s]|\([^()]*\))+)(?:\s+(?:\"[^\"]*\"|'[^']*'|\([^()]*\)))?\)"
 )
-# Reference-style definitions: [ref]: url   (footnote defs [^1]: are excluded)
-_MD_REFDEF = re.compile(r"^\s*\[(?!\^)([^\]]+)\]:\s*(\S+)", re.M)
+_MD_REFDEF = re.compile(r"^\s*\[(?!\^)([^\]]+)\]:\s*(<[^>\n]*>|\S+)", re.M)
 # Reference-style usages: [text][ref] and [text][]
 _MD_REFUSE = re.compile(r"(!?)\[([^\]]+)\]\[([^\]]*)\]")
 # Shortcut references: [ref]  (scanned on masked text; [^1] footnotes excluded)
 _MD_SHORTCUT = re.compile(r"(?<!!)\[(?!\^)([^\]]+)\]")
 # ATX headings, with or without the space: ## Install / ##Install
-_MD_HEADING = re.compile(r"^#{1,6}\s*(.+?)\s*#*\s*$", re.M)
+_MD_HEADING = re.compile(r"^(?:[ \t]*>+[ \t]*)?#{1,6}\s*(.+?)\s*#*\s*$", re.M)
 # Setext headings: Title\n=====  and  Title\n-----
 _MD_SETEXT = re.compile(r"^([^\n]+)\n(?:=+|-+)\s*$", re.M)
 # <img> with quoted or unquoted src
@@ -208,10 +224,88 @@ def _mask_spans(pattern: str, text: str, flags: int = 0) -> str:
 
 
 def _strip_code(text: str) -> str:
-    """Mask fenced code blocks (``` or ~~~) and inline code spans: documentation
-    *about* bad patterns (like this docstring) must not be flagged."""
-    text = _mask_spans(r"(```|~~~).*?\1", text, re.S)
-    return _mask_spans(r"`[^`\n]+`", text)
+    text = _mask_spans(r"<!--.*?-->", text, re.S)
+    lines = text.splitlines(keepends=True)
+    fence = None
+    result = []
+    for line in lines:
+        m = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if fence:
+            result.append(re.sub(r"[^\n]", " ", line))
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) and not m.group(2).strip():
+                fence = None
+        elif m:
+            fence = m.group(1)
+            result.append(re.sub(r"[^\n]", " ", line))
+        else:
+            result.append(line)
+    return _mask_spans(r"(?<!>)`(?![^`\n]*<[^>]+>`__?)[^`\n]+`", "".join(result))
+
+
+_HTML_TAG = re.compile(r"<(?P<tag>img|a|source)\b(?P<attrs>(?:[^>\"']|\"[^\"]*\"|'[^']*')*)>", re.I)
+_HTML_ATTR = re.compile(r"(?<![^\s/])(?P<name>[^\s=/>]+)\s*=\s*(?P<val>\"[^\"]*\"|'[^']*'|[^\"'\s>]+)")
+_RST_INLINE = re.compile(r"`[^`\n]*?<([^>\n]+)>`__?")
+_RST_TARGET = re.compile(r"^[ \t]+:target:[ \t]*(\S+)", re.M)
+
+
+def _html_spans(text):
+    for tag in _HTML_TAG.finditer(text):
+        kind = tag.group('tag').lower()
+        for attr in _HTML_ATTR.finditer(tag.group('attrs')):
+            name = attr.group('name').lower()
+            if not ((kind == 'a' and name == 'href') or (kind in ('img', 'source') and name in ('src', 'srcset'))):
+                continue
+            val = attr.group('val')
+            offset = tag.start('attrs') + attr.start('val')
+            if val[:1] in ("'", '"'):
+                val, offset = val[1:-1], offset + 1
+            spans = _srcset_spans(val) if name == 'srcset' else [(0, len(val))]
+            for a, b in spans:
+                yield val[a:b], offset+a, offset+b, kind != 'a'
+
+
+def _url_spans(text):
+    # Look ahead at each opening bracket so an outer link and its image both match.
+    for m in re.finditer(r'(?=(!?\[))', text):
+        pos = m.start()
+        if pos and text[pos-1] == '!':
+            continue
+        match = _MD_INLINE.match(text, pos)
+        if match:
+            url = match.group(2); start, end = match.span(2)
+            if url.startswith('<') and url.endswith('>'):
+                url, start, end = url[1:-1], start+1, end-1
+            yield url, start, end, bool(match.group(1))
+    uses = {}
+    for m in _MD_REFUSE.finditer(text):
+        name = (m.group(3) or m.group(2)).strip().lower()
+        uses.setdefault(name, set()).add(bool(m.group(1)))
+    masked = _mask_spans(_MD_INLINE.pattern, text)
+    masked = _mask_spans(_MD_REFUSE.pattern, masked)
+    masked = _mask_spans(_MD_REFDEF.pattern, masked, re.M)
+    for m in re.finditer(r'(!?)\[(?!\^)([^\]\n]+)\]', masked):
+        uses.setdefault(m.group(2).strip().lower(), set()).add(bool(m.group(1)))
+    for m in _MD_REFDEF.finditer(text):
+        url = m.group(2); start, end = m.span(2)
+        if url.startswith('<') and url.endswith('>'):
+            url, start, end = url[1:-1], start+1, end-1
+        yield url, start, end, uses.get(m.group(1).strip().lower()) == {True}
+    yield from _html_spans(text)
+    for pattern, image in ((_RST_IMAGE, True), (_RST_LINK, False), (_RST_INLINE, False)):
+        for m in pattern.finditer(text):
+            yield m.group(1), m.start(1), m.end(1), image
+    for m in _RST_IMAGE.finditer(text):
+        tail = text[m.end():]
+        block = re.match(r"(?:[^\n]*\n)(?:(?:[ \t]+[^\n]*|[ \t]*)\n?)*", tail)
+        if block:
+            for opt in _RST_TARGET.finditer(block.group()):
+                yield opt.group(1), m.end()+opt.start(1), m.end()+opt.end(1), False
+
+
+def _render_heading(text):
+    text = re.sub(r'!?\[([^\]]*)\]\([^)]*\)', r'\1', text)
+    text = re.sub(r'<[^>]*>', '', text)
+    return re.sub(r'[`*_~]', '', text)
 
 
 def _line_of(text: str, pos: int) -> int:
@@ -220,6 +314,7 @@ def _line_of(text: str, pos: int) -> int:
 
 def check_text(text: str, source: str = "<text>") -> list[Finding]:
     """Regex-based check for raw Markdown / RST long descriptions."""
+    original = text
     text = _strip_code(text)
     out: list[Finding] = []
 
@@ -236,35 +331,12 @@ def check_text(text: str, source: str = "<text>") -> list[Finding]:
         kind = "relative-svg" if stem.endswith(".svg") else ("relative-image" if is_image else "relative-link")
         out.append(Finding(kind, u, ctx(pos), HINTS[kind]))
 
-    # Inline Markdown images / links: ![alt](url), [text](url)
-    for m in _MD_INLINE.finditer(text):
-        add_url(m.group(2), m.start(), is_image=bool(m.group(1)))
-
-    # Reference-style definitions: [ref]: url
-    refdefs: dict[str, str] = {}
-    anchor_uses: list[tuple[str, int]] = []  # (target, pos)
+    for url, start, end, is_image in _url_spans(text):
+        add_url(url, start, is_image)
+    refdefs = {}
+    anchor_uses = []
     for m in _MD_REFDEF.finditer(text):
-        name = m.group(1).strip().lower()
-        url = m.group(2).strip()
-        refdefs.setdefault(name, url)
-        # NOTE: a definition whose target is "#anchor" is only validated when
-        # actually referenced ([text][ref] / [ref]); an unreferenced definition
-        # renders no link, so there is nothing broken to report.
-        if not url.startswith("#"):
-            add_url(url, m.start(), is_image=False)
-
-    # Raw <img> tags embedded in Markdown (quoted or unquoted src)
-    for m in _HTML_IMG_SRC.finditer(text):
-        src = m.group(1) or m.group(2) or m.group(3) or ""
-        add_url(src, m.start(), is_image=True)
-
-    # RST image / figure directives (incl. substitution form)
-    for m in _RST_IMAGE.finditer(text):
-        add_url(m.group(1), m.start(), is_image=True)
-
-    # RST hyperlink targets: .. _name: url
-    for m in _RST_LINK.finditer(text):
-        add_url(m.group(1), m.start(), is_image=False)
+        refdefs.setdefault(m.group(1).strip().lower(), m.group(2).strip().strip('<>'))
 
     # --- anchor targets --------------------------------------------------
     counts: dict[str, int] = {}
@@ -272,21 +344,30 @@ def check_text(text: str, source: str = "<text>") -> list[Finding]:
 
     def _register(raw: str) -> None:
         # Repeated headings get name, name-1, name-2... like GitHub/PyPI.
-        slug = _github_slug(raw)
+        slug = _github_slug(_render_heading(raw))
         if not slug:
             return
         n = counts.get(slug, 0)
         known.add(slug if n == 0 else f"{slug}-{n}")
         counts[slug] = n + 1
 
+    parser = _ReadmeHTMLParser()
+    parser.feed(text)
+    known.update(parser.ids)
+    anchor_uses.extend((target, sum(len(x) for x in text.splitlines(keepends=True)[:line-1])) for target, line in parser.anchors)
+
     for m in _MD_HEADING.finditer(text):
-        _register(m.group(1))
+        line_end = original.find("\n", m.start())
+        line = original[m.start():line_end if line_end >= 0 else len(original)]
+        heading = _MD_HEADING.match(line)
+        if heading:
+            _register(heading.group(1))
     for m in _MD_SETEXT.finditer(text):
-        _register(m.group(1))
+        _register(original[m.start(1):m.end(1)])
 
     # Inline anchors: [text](#anchor)
     for m in _MD_INLINE.finditer(text):
-        url = m.group(2).strip()
+        url = m.group(2).strip().strip("<>")
         if url.startswith("#") and len(url) > 1:
             anchor_uses.append((url[1:], m.start()))
 
@@ -308,7 +389,7 @@ def check_text(text: str, source: str = "<text>") -> list[Finding]:
             anchor_uses.append((url[1:], m.start()))
 
     for target, pos in anchor_uses:
-        if target not in known:
+        if unquote(target) not in known:
             out.append(Finding("broken-anchor", "#" + target, ctx(pos), HINTS["broken-anchor"]))
 
     out.sort(key=_sort_key)
@@ -331,7 +412,7 @@ def _pick_shallowest(candidates: list[str], path: str, what: str) -> str:
     by_depth: dict[int, list[str]] = {}
     for c in candidates:
         by_depth.setdefault(c.count("/"), []).append(c)
-    shallowest = sorted(by_depth[min(by_depth)])
+    shallowest = sorted(set(by_depth[min(by_depth)]))
     if len(shallowest) > 1:
         raise ValueError(f"multiple {what} files in {path}: {shallowest}")
     return shallowest[0]
@@ -351,7 +432,7 @@ def _read_wheel_metadata(path: str) -> str:
 
 def _read_tar_pkginfo(path: str) -> str:
     try:
-        with tarfile.open(path, "r:gz") as t:
+        with tarfile.open(path, "r:*") as t:
             member = _pick_shallowest(
                 [m.name for m in t.getmembers() if m.name.endswith("PKG-INFO")],
                 path, "PKG-INFO",
@@ -378,20 +459,22 @@ def _read_zip_pkginfo(path: str) -> str:
 
 def read_artifact(path: str) -> tuple[str, str, str, str]:
     """Return (name, version, content_type, long_description) for a wheel/sdist."""
-    if path.endswith(".whl"):
+    if str(path).lower().endswith(".whl"):
         raw = _read_wheel_metadata(path)
-    elif path.endswith((".tar.gz", ".tgz")):
+    elif str(path).lower().endswith((".tar.gz", ".tgz", ".tar.bz2", ".tar.xz", ".tar")):
         raw = _read_tar_pkginfo(path)
-    elif path.endswith(".zip"):
+    elif str(path).lower().endswith(".zip"):
         raw = _read_zip_pkginfo(path)
     else:
-        raise ValueError(f"unsupported artifact (want .whl, .tar.gz or .zip): {path}")
+        raise ValueError(f"unsupported artifact (want .whl, .zip, .tar.gz, .tgz, .tar.bz2, .tar.xz or .tar): {path}")
 
     msg = message_from_string(raw)
     ctype = (msg.get("Description-Content-Type") or "text/plain").split(";")[0].strip().lower()
     desc = msg.get_payload()
     if not isinstance(desc, str):
         desc = ""
+    if not desc.strip() and msg.get("Description"):
+        desc = re.sub(r"\r?\n[ \t]+", " ", msg.get("Description"))
     return (
         msg.get("Name") or "?",
         msg.get("Version") or "?",
@@ -439,6 +522,11 @@ def fetch_pypi(name: str, timeout: float = 20.0) -> tuple[str, str, str, str]:
 
 
 def check_description(content_type: str, description: str, source: str) -> list[Finding]:
-    if "html" in content_type.lower():
-        return check_html(description, source)
-    return check_text(description, source)
+    ctype = content_type.split(";", 1)[0].strip().lower()
+    out = []
+    if not description.strip() or description.strip() == "UNKNOWN":
+        out.append(Finding("missing-description", description.strip(), source, "Provide a non-empty package description."))
+    if ctype not in {"text/plain", "text/x-rst", "text/markdown"}:
+        out.append(Finding("unknown-content-type", ctype, source, "PyPI only renders text/plain, text/x-rst and text/markdown; other types may be rejected or unrendered."))
+    out.extend(check_html(description, source) if "html" in ctype else check_text(description, source))
+    return out
