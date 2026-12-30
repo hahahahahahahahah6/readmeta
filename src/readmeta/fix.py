@@ -32,16 +32,20 @@ sensible absolute form, so they are reported as remaining issues.
 
 from __future__ import annotations
 
+import base64
+import csv
+import hashlib
 import copy
 import io
 import re
 import tarfile
 import zipfile
 from dataclasses import dataclass
-from urllib.parse import urljoin
+from urllib.parse import urljoin, quote
 
 from .check import (
-    _HTML_IMG_SRC,
+    _url_spans,
+    _html_spans,
     _MD_INLINE,
     _MD_REFDEF,
     _RST_IMAGE,
@@ -85,7 +89,9 @@ def _join(base: str, url: str) -> str:
     u = u.lstrip("/")
     if not base.endswith("/"):
         base += "/"
-    return urljoin(base, u)
+    if re.match(r"^[A-Za-z]:", u):
+        u = "./" + u
+    return urljoin(base, quote(u, safe="/%:?&=#@+;,~!$'()*[]-._"))
 
 
 def _resolve(
@@ -148,27 +154,8 @@ def fix_text(
         if new != url.strip():
             edits.append((start, end, url.strip(), new, _classify(url, is_image)))
 
-    # Inline Markdown: ![alt](url), [text](url "title")
-    for m in _MD_INLINE.finditer(masked):
-        consider(m.group(2), m.start(2), m.end(2), bool(m.group(1)))
-
-    # Reference-style definitions: [ref]: url  (usages [text][ref] resolve
-    # through the definition, so fixing the definition fixes every usage)
-    for m in _MD_REFDEF.finditer(masked):
-        consider(m.group(2), m.start(2), m.end(2), False)
-
-    # Raw <img> tags embedded in Markdown (quoted or unquoted src)
-    for m in _HTML_IMG_SRC.finditer(masked):
-        for g in (1, 2, 3):
-            if m.group(g) is not None:
-                consider(m.group(g), m.start(g), m.end(g), True)
-                break
-
-    # RST image/figure directives and hyperlink targets
-    for m in _RST_IMAGE.finditer(masked):
-        consider(m.group(1), m.start(1), m.end(1), True)
-    for m in _RST_LINK.finditer(masked):
-        consider(m.group(1), m.start(1), m.end(1), False)
+    for url, start, end, is_image in _url_spans(masked):
+        consider(url, start, end, is_image)
 
     return _apply_edits(text, source, edits)
 
@@ -197,40 +184,6 @@ def _apply_edits(
 # HTML mode (for text/html long descriptions)
 # ---------------------------------------------------------------------------
 
-_HTML_TAG = re.compile(r"<(?P<tag>img|a|source)\b(?P<attrs>[^>]*?)>", re.I)
-_HTML_ATTR = re.compile(
-    r"(?P<name>src|href|srcset)\s*=\s*"
-    r"(?P<val>\"[^\"]*\"|'[^']*'|[^\"'\s>]+)",
-    re.I,
-)
-
-
-def _unquote(val: str) -> tuple[str, str, str]:
-    """Split an attribute value into (quote, inner, quote)."""
-    if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
-        return val[0], val[1:-1], val[-1]
-    return "", val, ""
-
-
-def _fix_srcset(
-    value: str, *, base_url: str | None, repo: str | None, ref: str
-) -> tuple[str, list[tuple[str, str]]]:
-    """Rewrite the URLs inside a srcset value, keeping descriptors (1x/2x)."""
-    out: list[str] = []
-    changed: list[tuple[str, str]] = []
-    for chunk in value.split(","):
-        chunk = chunk.strip()
-        if not chunk:
-            continue
-        tokens = chunk.split()
-        url = tokens[0]
-        if _fixable(url):
-            new = _resolve(url, base_url=base_url, repo=repo, ref=ref, is_image=True)
-            changed.append((url.strip(), new))
-            tokens[0] = new
-        out.append(" ".join(tokens))
-    return ", ".join(out), changed
-
 
 def fix_html(
     html: str,
@@ -241,40 +194,14 @@ def fix_html(
     ref: str = "main",
 ) -> tuple[str, list[Rewrite]]:
     """Rewrite relative URLs in an HTML description (<pre>/<code> masked)."""
-    masked = _mask_spans(r"<pre\b.*?</pre>", html, re.S | re.I)
+    masked = _mask_spans(r"<!--.*?-->", html, re.S)
+    masked = _mask_spans(r"<pre\b.*?</pre>", masked, re.S | re.I)
     masked = _mask_spans(r"<code\b.*?</code>", masked, re.S | re.I)
-    edits: list[tuple[int, int, str, str, str]] = []
-
-    for m in _HTML_TAG.finditer(masked):
-        is_image = m.group("tag").lower() in ("img", "source")
-        attrs = m.group("attrs")
-        base = m.start("attrs")
-        for am in _HTML_ATTR.finditer(attrs):
-            name = am.group("name").lower()
-            val = am.group("val")
-            q1, inner, q2 = _unquote(val)
-            vstart = base + am.start("val") + len(q1)
-            vend = vstart + len(inner)
-            if name == "srcset":
-                new_inner, changed = _fix_srcset(
-                    inner, base_url=base_url, repo=repo, ref=ref
-                )
-                if changed:
-                    edits.append((vstart, vend, inner.strip(), new_inner, "relative-image"))
-                # one edit per srcset attribute; break after handling
-                break
-            else:
-                if not _fixable(inner):
-                    continue
-                new = _resolve(
-                    inner, base_url=base_url, repo=repo, ref=ref,
-                    is_image=is_image or name == "src",
-                )
-                if new != inner.strip():
-                    edits.append(
-                        (vstart, vend, inner.strip(), new,
-                         _classify(inner, is_image or name == "src"))
-                    )
+    edits = []
+    for url, start, end, is_image in _html_spans(masked):
+        if _fixable(url):
+            new = _resolve(url, base_url=base_url, repo=repo, ref=ref, is_image=is_image)
+            edits.append((start, end, url, new, _classify(url, is_image)))
 
     return _apply_edits(html, source, edits)
 
@@ -305,15 +232,14 @@ def fix_description(
 def _replace_body(raw: str, new_desc: str) -> str:
     """Swap the long_description body of METADATA/PKG-INFO text, keeping headers."""
     m = re.search(r"\r?\n\r?\n", raw)
-    if not m:
-        return raw
-    head = raw[: m.start()]
+    head = raw[:m.start()] if m else raw.rstrip("\r\n")
+    head = re.sub(r"(?im)^Description:.*(?:\r?\n[ \t].*)*\r?\n?", "", head).rstrip("\r\n")
     body = new_desc if new_desc.endswith("\n") else new_desc + "\n"
     return head + "\n\n" + body
 
 
 def _metadata_member(path: str, names: list[str]) -> str:
-    if path.endswith(".whl"):
+    if str(path).lower().endswith(".whl"):
         return _pick_shallowest(
             [n for n in names if n.endswith(".dist-info/METADATA")],
             path, ".dist-info/METADATA",
@@ -325,33 +251,54 @@ def _metadata_member(path: str, names: list[str]) -> str:
 
 def _rewrite_zip_artifact(src: str, dst: str, new_desc: str) -> None:
     with zipfile.ZipFile(src) as zin:
-        member = _metadata_member(src, zin.namelist())
-        raw = zin.read(member).decode("utf-8", "replace")
-        new_raw = _replace_body(raw, new_desc).encode("utf-8")
+        infos = zin.infolist()
+        member = _metadata_member(src, list(dict.fromkeys(i.filename for i in infos)))
+        selected = next(i for i in reversed(infos) if i.filename == member)
+        new_raw = _replace_body(zin.read(selected).decode("utf-8", "replace"), new_desc).encode("utf-8")
+        record = member.rsplit('/', 1)[0] + '/RECORD' if src.lower().endswith('.whl') else None
         with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
-            for item in zin.infolist():
-                data = new_raw if item.filename == member else zin.read(item.filename)
+            for item in infos:
+                data = zin.read(item)
+                if item is selected:
+                    data = new_raw
+                elif item.filename == record:
+                    lines = data.decode('utf-8').splitlines(keepends=True)
+                    inp = io.StringIO(''.join(lines), newline='')
+                    reader = csv.reader(inp)
+                    digest = base64.urlsafe_b64encode(hashlib.sha256(new_raw).digest()).rstrip(b'=').decode('ascii')
+                    pieces = []
+                    previous = 0
+                    for row in reader:
+                        end = reader.line_num
+                        original = ''.join(lines[previous:end])
+                        previous = end
+                        if row and row[0] == member:
+                            out = io.StringIO(newline='')
+                            ending = '\r\n' if original.endswith('\r\n') else '\n' if original.endswith('\n') else ''
+                            csv.writer(out, lineterminator=ending or '\n').writerow([member, 'sha256=' + digest, str(len(new_raw))])
+                            original = out.getvalue() if ending else out.getvalue().rstrip('\n')
+                        pieces.append(original)
+                    data = ''.join(pieces).encode('utf-8')
                 zout.writestr(item, data)
 
 
 def _rewrite_tar_artifact(src: str, dst: str, new_desc: str) -> None:
-    with tarfile.open(src, "r:gz") as tin:
+    with tarfile.open(src, "r:*") as tin:
         members = tin.getmembers()
-        blobs: dict[str, bytes | None] = {}
-        for mi in members:
-            f = tin.extractfile(mi)
-            blobs[mi.name] = f.read() if f is not None else None
-    member = _metadata_member(src, [mi.name for mi in members])
-    raw = (blobs[member] or b"").decode("utf-8", "replace")
-    new_raw = _replace_body(raw, new_desc).encode("utf-8")
-    with tarfile.open(dst, "w:gz") as tout:
-        for mi in members:
-            ti = copy.copy(mi)
-            data = new_raw if mi.name == member else blobs[mi.name]
-            if data is None:  # pragma: no cover - exotic member types
-                continue
-            ti.size = len(data)
-            tout.addfile(ti, io.BytesIO(data))
+        name = _metadata_member(src, list(dict.fromkeys(m.name for m in members if m.isfile())))
+        selected = next(m for m in reversed(members) if m.name == name and m.isfile())
+        new_raw = _replace_body(tin.extractfile(selected).read().decode('utf-8', 'replace'), new_desc).encode('utf-8')
+        low = src.lower()
+        mode = 'w:gz' if low.endswith(('.tar.gz', '.tgz')) else 'w:bz2' if low.endswith('.tar.bz2') else 'w:xz' if low.endswith('.tar.xz') else 'w:'
+        with tarfile.open(dst, mode) as tout:
+            for member in members:
+                item = copy.copy(member)
+                if member.isfile():
+                    data = new_raw if member is selected else tin.extractfile(member).read()
+                    item.size = len(data)
+                    tout.addfile(item, io.BytesIO(data))
+                else:
+                    tout.addfile(item)
 
 
 def rewrite_artifact(
@@ -371,9 +318,9 @@ def rewrite_artifact(
     new_desc, rewrites = fix_description(
         ctype, desc, path, base_url=base_url, repo=repo, ref=ref
     )
-    if path.endswith((".whl", ".zip")):
+    if str(path).lower().endswith((".whl", ".zip")):
         _rewrite_zip_artifact(path, out_path, new_desc)
-    elif path.endswith((".tar.gz", ".tgz")):
+    elif str(path).lower().endswith((".tar.gz", ".tgz", ".tar.bz2", ".tar.xz", ".tar")):
         _rewrite_tar_artifact(path, out_path, new_desc)
     else:  # pragma: no cover - read_artifact already rejects these
         raise ValueError(f"unsupported artifact: {path}")
@@ -382,9 +329,7 @@ def rewrite_artifact(
 
 def fixed_artifact_name(filename: str) -> str:
     """foo-1.0-py3-none-any.whl -> foo-1.0-py3-none-any.fixed.whl."""
-    if filename.endswith(".tar.gz"):
-        return filename[:-7] + ".fixed.tar.gz"
-    if filename.endswith(".tgz"):
-        return filename[:-4] + ".fixed.tgz"
-    stem, _, ext = filename.rpartition(".")
-    return f"{stem}.fixed.{ext}" if stem else filename
+    for ext in (".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".tar", ".whl", ".zip"):
+        if filename.lower().endswith(ext):
+            return filename[:-len(ext)] + ".fixed" + filename[-len(ext):]
+    return filename
